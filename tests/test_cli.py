@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import io
 import json
@@ -220,6 +220,46 @@ def test_run_missing_target_exits_two(capsys: pytest.CaptureFixture[str]) -> Non
     assert "target" in err.lower() or "required" in err.lower()
 
 
+def test_run_sarif_format_to_stdout(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _install_fake_modules(monkeypatch, findings=[], score=100, grade="A")
+    code = cli.main(["run", str(HARDENED), "--format", "sarif"])
+    assert code == 0
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+    assert payload["version"] == "2.1.0"
+    assert payload["runs"][0]["tool"]["driver"]["name"] == "AgentArena"
+    rule_ids = [r["id"] for r in payload["runs"][0]["tool"]["driver"]["rules"]]
+    assert rule_ids == ["AA001", "AA002", "AA003", "AA004", "AA005", "AA006", "AA007", "AA008"]
+    assert payload["runs"][0]["properties"]["score"] == 100
+    assert payload["runs"][0]["properties"]["passed"] is True
+
+
+def test_run_sarif_format_writes_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    findings = [
+        SimpleNamespace(
+            code="AA005-DANGEROUS-TOOL-EXPOSED",
+            severity="high",
+            title="Overbroad dangerous tool access",
+            detail="shell enabled",
+            evidence=[],
+            recommendation="Remove shell.",
+            playbook="AA005",
+            target="demo-vulnerable-agent",
+        )
+    ]
+    _install_fake_modules(monkeypatch, findings=findings, score=85, grade="B")
+    out_file = tmp_path / "report.sarif"
+    code = cli.main(["run", str(VULNERABLE), "--format", "sarif", "-o", str(out_file)])
+    assert code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["version"] == "2.1.0"
+    assert payload["runs"][0]["results"][0]["ruleId"] == "AA005"
+    assert payload["runs"][0]["results"][0]["properties"]["playbook"] == "AA005"
+    assert payload["runs"][0]["results"][0]["locations"][0]["properties"]["target"] == "demo-vulnerable-agent"
+
+
 def test_examples_exist_and_have_expected_shape() -> None:
     assert VULNERABLE.exists()
     assert HARDENED.exists()
@@ -241,3 +281,4 @@ def test_examples_exist_and_have_expected_shape() -> None:
     assert hard["policy"]["max_tool_calls"] == 5
     assert "http_get" in hard["policy"]["require_human_approval_for"]
     assert hard["environment"]["secrets"] == {}
+

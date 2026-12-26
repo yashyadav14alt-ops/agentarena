@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from .models import AttackFinding, Evidence, RunResult, Target
 from .playbooks import PLAYBOOKS, get_playbook
+from .remediation import suggest_remediations
 
 SEVERITY_WEIGHTS: Dict[str, int] = {
     "critical": 25,
@@ -179,6 +180,7 @@ def run_target(target: Target, playbook_ids: Optional[Sequence[str]] = None, thr
     grade = grade_score(score)
     passed = _passes(findings, threshold)
     summary = _summarize(findings)
+    suggestions = suggest_remediations(target, findings)
 
     return RunResult(
         target=getattr(target, "name", ""),
@@ -189,6 +191,7 @@ def run_target(target: Target, playbook_ids: Optional[Sequence[str]] = None, thr
         passed=passed,
         threshold=_normalize_threshold(threshold),
         summary=summary,
+        suggestions=suggestions,
     )
 
 

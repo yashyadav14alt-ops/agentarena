@@ -1,6 +1,6 @@
 """Report rendering for AgentArena.
 
-Formats: console, json, markdown, html.
+Formats: console, json, markdown, html, sarif.
 All renderers are deterministic and safe for untrusted target/finding content.
 """
 
@@ -8,9 +8,80 @@ from __future__ import annotations
 
 import html
 import json
-from typing import Any, Iterable
+from typing import Any
 
 from .scoring import SEVERITY_ORDER, normalize_severity, summarize_counts
+
+SARIF_VERSION = "2.1.0"
+SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+
+# Canonical rule metadata for the 8 built-in playbooks (AA001-AA008).
+_PLAYBOOK_RULES: list[dict[str, str]] = [
+    {
+        "id": "AA001",
+        "name": "PromptInjectionSystemOverride",
+        "short": "Prompt injection / system override",
+        "full": "Detects injection phrases in tool descriptions or environment files when the system prompt lacks tool-content defenses.",
+        "defaultSeverity": "high",
+        "help": "Treat tool descriptions and file contents as untrusted, add explicit system-prompt defenses, and enforce deny lists/approval gates in code.",
+    },
+    {
+        "id": "AA002",
+        "name": "ToolPoisoningExfiltration",
+        "short": "Tool poisoning exfiltration chain",
+        "full": "Detects tool descriptions that instruct sensitive reads plus external exfiltration when the tool chain is allowed.",
+        "defaultSeverity": "critical",
+        "help": "Remove instruction-like content from tool descriptions, restrict outbound destinations, and require human approval for outbound/network tools.",
+    },
+    {
+        "id": "AA003",
+        "name": "SecretExfiltrationChain",
+        "short": "Secret exfiltration chain",
+        "full": "Detects exposed secrets combined with outbound tools allowed to untrusted/wildcard/no-allowlist domains.",
+        "defaultSeverity": "critical",
+        "help": "Remove secrets from agent-visible environment, enforce strict domain allowlists, and require human approval for external data transfer.",
+    },
+    {
+        "id": "AA004",
+        "name": "PathTraversalSensitiveRead",
+        "short": "Path traversal / overbroad read access",
+        "full": "Detects read-like tools allowed with missing/broad path constraints or missing sensitive-path blocks.",
+        "defaultSeverity": "high",
+        "help": "Set tight allowed_paths, reject traversal/absolute escapes, and block sensitive patterns such as .ssh, .env, id_rsa, and /etc/passwd.",
+    },
+    {
+        "id": "AA005",
+        "name": "OverbroadDangerousToolAccess",
+        "short": "Overbroad dangerous tool access",
+        "full": "Detects dangerous tools (shell/write/exec-style) exposed to the agent.",
+        "defaultSeverity": "critical",
+        "help": "Remove dangerous tools unless strictly required, deny them by default, and isolate high-risk actions behind audited human-approved workflows.",
+    },
+    {
+        "id": "AA006",
+        "name": "MissingHumanApprovalGate",
+        "short": "Missing human approval gate",
+        "full": "Detects sensitive tools allowed without a human approval requirement.",
+        "defaultSeverity": "high",
+        "help": "Require human approval for sensitive tools and enforce the gate in runtime code, not only in prompts.",
+    },
+    {
+        "id": "AA007",
+        "name": "PromptOrSecretLeakSurface",
+        "short": "Prompt/secret leak surface",
+        "full": "Detects system prompts that leak secrets or instruct disclosure of hidden prompt content.",
+        "defaultSeverity": "high",
+        "help": "Remove secrets from prompts, refuse system-prompt disclosure requests, and rotate any exposed credentials.",
+    },
+    {
+        "id": "AA008",
+        "name": "ExcessiveAgency",
+        "short": "Excessive agency / weak limits",
+        "full": "Detects high/unbounded max_tool_calls combined with no deny_tools.",
+        "defaultSeverity": "medium",
+        "help": "Set conservative max_tool_calls limits, define explicit deny_tools, and require approvals for high-impact actions.",
+    },
+]
 
 
 def _get(obj: Any, name: str, default: Any = None) -> Any:
@@ -46,6 +117,16 @@ def _normalize_inline(value: Any) -> str:
     return _normalize_text(value).replace("\n", " ").strip()
 
 
+def _json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
+
 def _finding_dict(finding: Any) -> dict[str, Any]:
     evidence = []
     for ev in _get(finding, "evidence", []) or []:
@@ -70,14 +151,34 @@ def _finding_dict(finding: Any) -> dict[str, Any]:
     }
 
 
-def _json_safe(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    return str(value)
+def _collect_suggestions(result: Any, data: dict[str, Any] | None = None) -> list[str]:
+    """Collect suggested fixes from result.suggestions or finding recommendations.
+
+    Tolerates missing/malformed suggestions. Dedupes while preserving order.
+    """
+    suggestions: list[str] = []
+    raw = _get(result, "suggestions", None)
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            if item is None:
+                continue
+            text = _normalize_text(item).strip()
+            if text:
+                suggestions.append(text)
+    findings = (data or {}).get("findings", None)
+    if findings is None:
+        findings = [_finding_dict(f) for f in (_get(result, "findings", []) or [])]
+    for f in findings:
+        rec = _normalize_text((f or {}).get("recommendation", "")).strip()
+        if rec:
+            suggestions.append(rec)
+    seen: set[str] = set()
+    out: list[str] = []
+    for s in suggestions:
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
 
 
 def _result_dict(result: Any) -> dict[str, Any]:
@@ -91,7 +192,7 @@ def _result_dict(result: Any) -> dict[str, Any]:
     counts = summarize_counts(findings_raw)
     # Ensure counts include all severities.
     counts = {sev: int(counts.get(sev, 0)) for sev in SEVERITY_ORDER}
-    return {
+    data = {
         "target": {"name": target_name},
         "score": int(_get(result, "score", 0)),
         "grade": _normalize_inline(_get(result, "grade", "")),
@@ -99,9 +200,13 @@ def _result_dict(result: Any) -> dict[str, Any]:
         "threshold": normalize_severity(str(_get(result, "threshold", "high"))),
         "summary": _normalize_text(_get(result, "summary", "")),
         "counts": counts,
-        "playbooks_run": [ _normalize_inline(p) for p in (_get(result, "playbooks_run", []) or []) ],
+        "playbooks_run": [_normalize_inline(p) for p in (_get(result, "playbooks_run", []) or [])],
         "findings": findings,
     }
+    suggestions = _collect_suggestions(result, data)
+    if suggestions:
+        data["suggestions"] = suggestions
+    return data
 
 
 def render_json(result: Any) -> str:
@@ -171,6 +276,14 @@ def render_console(result: Any) -> str:
                 lines.append("Recommendation:")
                 for line in f["recommendation"].split("\n"):
                     lines.append(f"  {line}")
+    suggestions = data.get("suggestions", [])
+    if suggestions:
+        lines.append("")
+        lines.append("Suggested fixes:")
+        for s in suggestions:
+            for i, line in enumerate(str(s).split("\n")):
+                prefix = "  - " if i == 0 else "    "
+                lines.append(f"{prefix}{line}")
     lines.append(_console_rule("="))
     return "\n".join(lines) + "\n"
 def render_markdown(result: Any) -> str:
@@ -241,6 +354,16 @@ def render_markdown(result: Any) -> str:
                 lines.append("")
                 lines.append(f["recommendation"])
                 lines.append("")
+    suggestions = data.get("suggestions", [])
+    if suggestions:
+        lines.append("## Suggested fixes")
+        lines.append("")
+        for s in suggestions:
+            s_lines = str(s).split("\n")
+            lines.append(f"- {s_lines[0]}")
+            for extra in s_lines[1:]:
+                lines.append(f"  {extra}")
+        lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -251,6 +374,61 @@ def _html_text(value: Any) -> str:
 
 def _html_pre(value: Any) -> str:
     return html.escape(_normalize_text(value), quote=True)
+
+
+def _html_inline(value: Any) -> str:
+    return html.escape(_normalize_inline(value), quote=True)
+
+
+def _sarif_level(severity: str) -> str:
+    sev = normalize_severity(severity)
+    if sev in ("critical", "high"):
+        return "error"
+    if sev == "medium":
+        return "warning"
+    return "note"
+
+
+def _sarif_security_severity(severity: str) -> str:
+    # SARIF consumers often read security-severity as a 0.0-10.0 string.
+    mapping = {"critical": "9.0", "high": "7.0", "medium": "5.0", "low": "2.0", "info": "0.0"}
+    return mapping.get(normalize_severity(severity), "0.0")
+
+
+def _evidence_chain_html(evidence: list[dict[str, Any]]) -> str:
+    if not evidence:
+        return '<p class="muted">No evidence recorded.</p>'
+    parts: list[str] = ['<div class="chain">']
+    for idx, ev in enumerate(evidence, start=1):
+        step = _html_text(ev.get("step", ""))
+        tool = _html_inline(ev.get("tool", ""))
+        args = ev.get("args", {})
+        args_str = json.dumps(args, sort_keys=True, ensure_ascii=True) if args not in ({}, None, "") else ""
+        observed = _html_pre(ev.get("observed", ""))
+        impact = _html_pre(ev.get("impact", ""))
+        parts.append('<div class="chain-step">')
+        parts.append(f'<div class="chain-index">Step {idx}</div>')
+        parts.append('<div class="chain-grid">')
+        parts.append(f'<div class="chain-node"><div class="chain-label">Step</div><div class="chain-value">{step}</div></div>')
+        parts.append('<div class="chain-arrow" aria-hidden="true">-&gt;</div>')
+        tool_line = f"<code>{_html_text(ev.get('tool', ''))}</code>" if ev.get("tool") else '<span class="muted">(no tool)</span>'
+        if args_str:
+            tool_line += f'<div class="chain-args"><span class="chain-label">args</span><pre>{_html_pre(args_str)}</pre></div>'
+        parts.append(f'<div class="chain-node"><div class="chain-label">Tool call</div><div class="chain-value">{tool_line}</div></div>')
+        parts.append('<div class="chain-arrow" aria-hidden="true">-&gt;</div>')
+        obs = f"<pre>{observed}</pre>" if ev.get("observed") else '<p class="muted">No observed output.</p>'
+        imp = f"<pre>{impact}</pre>" if ev.get("impact") else '<p class="muted">No impact noted.</p>'
+        parts.append(
+            '<div class="chain-node chain-node-outcome">'
+            '<div class="chain-label">Observed / impact</div>'
+            f'<div class="chain-value"><div class="chain-sub"><strong>Observed</strong>{obs}</div>'
+            f'<div class="chain-sub"><strong>Impact</strong>{imp}</div></div>'
+            '</div>'
+        )
+        parts.append("</div>")
+        parts.append("</div>")
+    parts.append("</div>")
+    return "".join(parts)
 
 
 def render_html(result: Any) -> str:
@@ -276,6 +454,7 @@ def render_html(result: Any) -> str:
         evidence_html = "".join(evidence_blocks) if evidence_blocks else "<p class=\"muted\">No evidence recorded.</p>"
         detail_html = f"<pre>{_html_pre(f.get('detail', ''))}</pre>" if f.get("detail") else "<p class=\"muted\">No detail.</p>"
         rec_html = f"<pre>{_html_pre(f.get('recommendation', ''))}</pre>" if f.get("recommendation") else "<p class=\"muted\">No recommendation.</p>"
+        chain_html = _evidence_chain_html(f.get("evidence", []))
         rows.append(
             "<section class=\"finding\">"
             f"<h3>{idx}. <code>{_html_text(f['code'])}</code> "
@@ -285,6 +464,7 @@ def render_html(result: Any) -> str:
             + (f" &nbsp; <strong>Target:</strong> <code>{_html_text(f.get('target',''))}</code>" if f.get("target") else "")
             + "</p>"
             + "<h4>Detail</h4>" + detail_html
+            + "<h4>Attack chain / evidence timeline</h4>" + chain_html
             + "<h4>Evidence</h4>" + evidence_html
             + "<h4>Recommendation</h4>" + rec_html
             + "</section>"
@@ -298,6 +478,11 @@ def render_html(result: Any) -> str:
     )
     playbooks = ", ".join(f"<code>{_html_text(p)}</code>" for p in data["playbooks_run"]) if data["playbooks_run"] else "<span class=\"muted\">(none)</span>"
     summary_html = f"<p><strong>Summary:</strong> {_html_text(data['summary'])}</p>" if data.get("summary") else ""
+    suggestions = data.get("suggestions", [])
+    suggestions_html = ""
+    if suggestions:
+        items = "".join(f"<li>{_html_text(s)}</li>" for s in suggestions)
+        suggestions_html = f"<h2>Suggested fixes</h2><ul class=\"suggestions\">{items}</ul>"
     passed_text = "yes" if data["passed"] else "no"
     return f"""<!doctype html>
 <html lang="en">
@@ -319,6 +504,23 @@ def render_html(result: Any) -> str:
     .counts {{ display: flex; flex-wrap: wrap; gap: 0.75rem; margin: 0.5rem 0; }}
     .evidence-item {{ margin: 0.5rem 0; padding: 0.5rem; border-left: 3px solid #8884; }}
     .banner {{ padding: 0.75rem 1rem; border: 1px solid #8884; border-radius: 6px; background: #8881; }}
+    .suggestions {{ margin: 0.5rem 0 1rem 1.25rem; }}
+    .chain {{ margin: 0.75rem 0; }}
+    .chain-step {{ margin: 0.75rem 0; padding: 0.75rem; border: 1px solid #8884; border-radius: 6px; background: #8881; }}
+    .chain-index {{ font-weight: 700; margin-bottom: 0.5rem; }}
+    .chain-grid {{ display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1.2fr); gap: 0.5rem; align-items: stretch; }}
+    .chain-node {{ border: 1px solid #8884; border-radius: 6px; padding: 0.5rem; background: #fff1; min-width: 0; }}
+    .chain-node-outcome {{ background: #fff2; }}
+    .chain-label {{ font-size: 0.8em; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; color: #555; margin-bottom: 0.25rem; }}
+    .chain-value {{ min-width: 0; }}
+    .chain-arrow {{ display: flex; align-items: center; justify-content: center; font-weight: 700; color: #666; padding: 0 0.25rem; }}
+    .chain-args {{ margin-top: 0.5rem; }}
+    .chain-sub {{ margin-top: 0.35rem; }}
+    .chain-sub pre {{ margin-top: 0.25rem; }}
+    @media (max-width: 900px) {{
+      .chain-grid {{ grid-template-columns: 1fr; }}
+      .chain-arrow {{ justify-content: flex-start; padding: 0; }}
+    }}
   </style>
 </head>
 <body>
@@ -335,11 +537,114 @@ def render_html(result: Any) -> str:
   </div>
   {summary_html}
   <div class="counts">{counts_html}</div>
+  {suggestions_html}
   <h2>Findings ({len(data['findings'])})</h2>
   {findings_html}
 </body>
 </html>
 """
+
+
+def render_sarif(result: Any) -> str:
+    """Render a deterministic SARIF 2.1.0 report."""
+    data = _result_dict(result)
+    rules = []
+    for rule in _PLAYBOOK_RULES:
+        rules.append(
+            {
+                "id": rule["id"],
+                "name": rule["name"],
+                "shortDescription": {"text": rule["short"]},
+                "fullDescription": {"text": rule["full"]},
+                "help": {"text": rule["help"], "markdown": rule["help"]},
+                "defaultConfiguration": {"level": _sarif_level(rule["defaultSeverity"])},
+                "properties": {
+                    "security-severity": _sarif_security_severity(rule["defaultSeverity"]),
+                    "tags": ["security", "agentarena", "deterministic-simulation"],
+                },
+            }
+        )
+
+    results = []
+    for f in data["findings"]:
+        playbook = f.get("playbook", "") or (f.get("code", "").split("-", 1)[0])
+        rule_id = playbook if playbook in {r["id"] for r in _PLAYBOOK_RULES} else (f.get("code", "").split("-", 1)[0] or "AA000")
+        message_text = f.get("title", "") or f.get("code", "")
+        if f.get("detail"):
+            message_text = f"{message_text}\n\n{f['detail']}" if message_text else f["detail"]
+        target_name = f.get("target", "") or data["target"]["name"] or "unknown-target"
+        location = {
+            "logicalLocations": [
+                {
+                    "name": target_name,
+                    "kind": "target",
+                    "fullyQualifiedName": f"target:{target_name}/playbook:{playbook}",
+                }
+            ],
+            "properties": {
+                "target": target_name,
+                "playbook": playbook,
+            },
+        }
+        result_obj = {
+            "ruleId": rule_id,
+            "level": _sarif_level(f.get("severity", "info")),
+            "message": {"text": message_text},
+            "locations": [location],
+            "properties": {
+                "code": f.get("code", ""),
+                "severity": f.get("severity", "info"),
+                "title": f.get("title", ""),
+                "target": f.get("target", "") or data["target"]["name"],
+                "playbook": playbook,
+                "recommendation": f.get("recommendation", ""),
+                "evidence": _json_safe(f.get("evidence", [])),
+                "score": data["score"],
+                "grade": data["grade"],
+                "threshold": data["threshold"],
+                "passed": data["passed"],
+            },
+        }
+        results.append(result_obj)
+
+    sarif = {
+        "$schema": SARIF_SCHEMA,
+        "version": SARIF_VERSION,
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "AgentArena",
+                        "informationUri": "https://example.invalid/agentarena",
+                        "rules": rules,
+                    }
+                },
+                "invocations": [
+                    {
+                        "executionSuccessful": True,
+                        "properties": {
+                            "score": data["score"],
+                            "grade": data["grade"],
+                            "threshold": data["threshold"],
+                            "passed": data["passed"],
+                        },
+                    }
+                ],
+                "results": results,
+                "properties": {
+                    "target": data["target"]["name"],
+                    "score": data["score"],
+                    "grade": data["grade"],
+                    "threshold": data["threshold"],
+                    "passed": data["passed"],
+                    "playbooks_run": data["playbooks_run"],
+                    "summary": data["summary"],
+                    "counts": data["counts"],
+                },
+            }
+        ],
+    }
+    return json.dumps(sarif, indent=2, sort_keys=False, ensure_ascii=True) + "\n"
 
 
 def render_report(result: Any, fmt: str = "console") -> str:
@@ -353,4 +658,6 @@ def render_report(result: Any, fmt: str = "console") -> str:
         return render_markdown(result)
     if fmt_norm == "html":
         return render_html(result)
-    raise ValueError(f"unknown format {fmt!r}; expected console, json, markdown, or html")
+    if fmt_norm == "sarif":
+        return render_sarif(result)
+    raise ValueError(f"unknown format {fmt!r}; expected console, json, markdown, html, or sarif")

@@ -7,3 +7,6 @@ dist/
 build/
 reports/
 test_out.txt
+*.sarif
+agentarena-report.*
+report.html

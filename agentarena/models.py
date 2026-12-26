@@ -190,6 +190,7 @@ class RunResult:
     passed: bool = True
     threshold: str = "high"
     summary: str = ""
+    suggestions: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.target = str(self.target)
@@ -200,3 +201,4 @@ class RunResult:
         self.threshold = _normalize_severity(self.threshold)
         self.passed = bool(self.passed)
         self.summary = str(self.summary or "")
+        self.suggestions = [str(item) for item in (self.suggestions or [])]

@@ -135,7 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("target", nargs="?", help="Path to target JSON file.")
     run.add_argument(
         "--format",
-        choices=["console", "json", "markdown", "html"],
+        choices=["console", "json", "markdown", "html", "sarif"],
         default="console",
         help="Report format (default: console).",
     )
@@ -160,6 +160,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("playbooks", help="List available playbook IDs.")
+
+    imp = sub.add_parser(
+        "import-mcp",
+        help="Import an MCP config into AgentArena target JSON (authorized local use only).",
+        description=(
+            "Convert an MCP config (mcpServers/servers) into AgentArena target JSON. "
+            "Optionally probe local stdio servers to import tool metadata. "
+            "Only probe servers you trust to run locally."
+        ),
+    )
+    imp.add_argument("config", help="Path to MCP config JSON file.")
+    imp.add_argument("--server", help="Import only this MCP server name.")
+    imp.add_argument("--probe", action="store_true", help="Probe local stdio MCP servers to import tool metadata (runs configured command).")
+    imp.add_argument("--timeout", type=float, default=10.0, help="Probe timeout seconds (default: 10).")
+    imp.add_argument("-o", "--output", help="Write imported target JSON to FILE (or directory when multiple targets).")
+    imp.add_argument("--format", choices=["json"], default="json", help="Output format (default: json).")
     return parser
 
 
@@ -244,6 +260,64 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0 if result_passed else 1
 
 
+def _cmd_import_mcp(args: argparse.Namespace) -> int:
+    try:
+        from .import_mcp import import_mcp_config  # type: ignore
+    except Exception as exc:
+        print(f"agentarena import-mcp: error: unable to import MCP bridge: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        targets = import_mcp_config(
+            args.config,
+            server_name=args.server,
+            probe=bool(args.probe),
+            timeout=float(args.timeout),
+        )
+    except Exception as exc:
+        print(f"agentarena import-mcp: error: {exc}", file=sys.stderr)
+        return 2
+
+    if not targets:
+        print("agentarena import-mcp: error: no MCP servers found/imported", file=sys.stderr)
+        return 2
+
+    try:
+        import json
+        if args.output:
+            out = args.output
+            if len(targets) == 1:
+                with open(out, "w", encoding="utf-8", newline="\n") as f:
+                    json.dump(targets[0], f, indent=2, ensure_ascii=False)
+                    f.write("\n")
+            else:
+                # directory or prefix
+                from pathlib import Path as _Path
+                outp = _Path(out)
+                if outp.suffix.lower() == ".json":
+                    # write a list
+                    with open(outp, "w", encoding="utf-8", newline="\n") as f:
+                        json.dump(targets, f, indent=2, ensure_ascii=False)
+                        f.write("\n")
+                else:
+                    outp.mkdir(parents=True, exist_ok=True)
+                    for item in targets:
+                        name = item.get("name", "target").replace("/", "_").replace("\\", "_")
+                        with open(outp / f"{name}.json", "w", encoding="utf-8", newline="\n") as f:
+                            json.dump(item, f, indent=2, ensure_ascii=False)
+                            f.write("\n")
+        else:
+            if len(targets) == 1:
+                sys.stdout.write(json.dumps(targets[0], indent=2, ensure_ascii=False) + "\n")
+            else:
+                sys.stdout.write(json.dumps(targets, indent=2, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        print(f"agentarena import-mcp: error: failed to write output: {exc}", file=sys.stderr)
+        return 2
+
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     try:
@@ -265,6 +339,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_playbooks(args)
         if args.command == "run":
             return _cmd_run(args)
+        if args.command == "import-mcp":
+            return _cmd_import_mcp(args)
         parser.print_help()
         return 2
     except KeyboardInterrupt:

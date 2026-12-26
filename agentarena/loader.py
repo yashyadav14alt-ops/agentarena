@@ -101,6 +101,25 @@ def load_target(path: str | Path) -> Target:
             f"invalid JSON in target file {source}: {exc.msg} (line {exc.lineno}, column {exc.colno})"
         ) from exc
 
+    # Convenience: allow a single-item list or {"targets":[...]} from import-mcp.
+    if isinstance(data, list):
+        if len(data) == 1 and isinstance(data[0], dict):
+            data = data[0]
+        else:
+            names = [str(x.get("name", "?")) for x in data if isinstance(x, dict)]
+            raise ValueError(
+                f"target file contains {len(data)} targets {names}; select one (use import-mcp --server NAME or save a single target)"
+            )
+    if isinstance(data, dict) and isinstance(data.get("targets"), list) and "name" not in data:
+        targets = data["targets"]
+        if len(targets) == 1 and isinstance(targets[0], dict):
+            data = targets[0]
+        else:
+            names = [str(x.get("name", "?")) for x in targets if isinstance(x, dict)]
+            raise ValueError(
+                f"target file contains {len(targets)} targets {names}; select one (use import-mcp --server NAME or save a single target)"
+            )
+
     obj = _expect_object(data, "target")
 
     if "name" not in obj:

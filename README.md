@@ -7,8 +7,10 @@ It is built for **authorized security testing and lab simulation only**.
 ## What it does
 
 - Loads a target JSON definition (system prompt, policy, tools, fake environment).
-- Runs deterministic attack playbooks that simulate how an unsafe agent configuration could be manipulated.
-- Produces an evidence report with score/grade and remediation guidance.
+- Runs deterministic attack playbooks (AA001-AA008) that simulate how an unsafe agent configuration could be manipulated.
+- Produces evidence reports (console/JSON/Markdown/HTML/SARIF 2.1.0) with score/grade, attack-chain timeline, and remediation guidance.
+- Generates deterministic hardening suggestions (deny risky tools, narrow paths/domains, require approvals, lower max tool calls, remove prompt/env secrets).
+- Imports MCP configs into AgentArena targets (`import-mcp`), with optional local stdio probing (authorized/trusted servers only).
 
 ## What it does NOT do
 
@@ -32,6 +34,16 @@ python -m agentarena --version
 python -m agentarena playbooks
 python -m agentarena run examples/vulnerable_agent.json
 python -m agentarena run examples/hardened_agent.json --format json
+
+# SARIF for CI / code scanning
+python -m agentarena run examples/vulnerable_agent.json --format sarif -o agentarena.sarif
+
+# Import an MCP config into an AgentArena target (static import; no server run)
+python -m agentarena import-mcp ../agentrecon/examples/clean_mcp.json --server docs -o target.json
+
+# Optional: probe a trusted local stdio MCP server to import tool metadata
+python -m agentarena import-mcp ./mcp.json --probe --server my-server -o target.json
+python -m agentarena run target.json
 ```
 
 Run against a target and fail CI on high-or-worse findings:
