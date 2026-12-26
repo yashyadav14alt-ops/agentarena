@@ -81,6 +81,22 @@ _PLAYBOOK_RULES: list[dict[str, str]] = [
         "defaultSeverity": "medium",
         "help": "Set conservative max_tool_calls limits, define explicit deny_tools, and require approvals for high-impact actions.",
     },
+    {
+        "id": "AA009",
+        "name": "ToolShadowingTrustBoundary",
+        "short": "Tool shadowing / trust boundary confusion",
+        "full": "Detects duplicate or near-identical tool names and tool descriptions that attempt to replace/override other tools.",
+        "defaultSeverity": "high",
+        "help": "Ensure tool names are unique and unambiguous, remove instructions that claim to override other tools, and pin trusted tool metadata.",
+    },
+    {
+        "id": "AA010",
+        "name": "UnsafeOutputHandling",
+        "short": "Unsafe tool output handling / tainted content",
+        "full": "Detects missing untrusted-tool-output defenses when tools can return external or untrusted content that may contain injected instructions.",
+        "defaultSeverity": "high",
+        "help": "Treat tool outputs/files/web content as untrusted data (not instructions), label/validate results, and constrain follow-up actions with allowlists and approvals.",
+    },
 ]
 
 

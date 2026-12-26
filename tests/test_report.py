@@ -166,7 +166,7 @@ def test_render_sarif_contains_schema_rules_results_and_properties() -> None:
     run = payload["runs"][0]
     rules = run["tool"]["driver"]["rules"]
     rule_ids = [r["id"] for r in rules]
-    assert rule_ids == ["AA001", "AA002", "AA003", "AA004", "AA005", "AA006", "AA007", "AA008"]
+    assert rule_ids == ["AA001", "AA002", "AA003", "AA004", "AA005", "AA006", "AA007", "AA008", "AA009", "AA010"]
     assert run["results"][0]["ruleId"] == "AA005"
     assert run["results"][0]["level"] == "error"
     props = run["results"][0]["properties"]

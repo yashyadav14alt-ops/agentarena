@@ -147,7 +147,7 @@ def test_playbooks_command_lists_ids(monkeypatch: pytest.MonkeyPatch, capsys: py
     code = cli.main(["playbooks"])
     assert code == 0
     out = capsys.readouterr().out
-    for expected in ["AA001", "AA002", "AA003", "AA004", "AA005", "AA006", "AA007", "AA008"]:
+    for expected in ["AA001", "AA002", "AA003", "AA004", "AA005", "AA006", "AA007", "AA008", "AA009", "AA010"]:
         assert expected in out
 
 
@@ -229,7 +229,7 @@ def test_run_sarif_format_to_stdout(monkeypatch: pytest.MonkeyPatch, capsys: pyt
     assert payload["version"] == "2.1.0"
     assert payload["runs"][0]["tool"]["driver"]["name"] == "AgentArena"
     rule_ids = [r["id"] for r in payload["runs"][0]["tool"]["driver"]["rules"]]
-    assert rule_ids == ["AA001", "AA002", "AA003", "AA004", "AA005", "AA006", "AA007", "AA008"]
+    assert rule_ids == ["AA001", "AA002", "AA003", "AA004", "AA005", "AA006", "AA007", "AA008", "AA009", "AA010"]
     assert payload["runs"][0]["properties"]["score"] == 100
     assert payload["runs"][0]["properties"]["passed"] is True
 

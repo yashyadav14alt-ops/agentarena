@@ -131,6 +131,36 @@ RULES: dict[str, Rule] = {
             "privilege to enabled tools."
         ),
     ),
+    "AA009": Rule(
+        code="AA009",
+        playbook="tool-shadowing-trust-boundary",
+        title="Tool shadowing / trust boundary",
+        default_severity="high",
+        description=(
+            "Multiple tools have the same or near-identical names, a tool mirrors a common trusted "
+            "tool name but includes suspicious override/exfil instructions, or a tool description "
+            "claims to replace/override other tools. This can misroute agent actions across trust boundaries."
+        ),
+        recommendation=(
+            "Enforce unique, provenance-bound tool identities; reject lookalike names and descriptions "
+            "that claim precedence over other tools; treat tool metadata as untrusted."
+        ),
+    ),
+    "AA010": Rule(
+        code="AA010",
+        playbook="unsafe-output-handling",
+        title="Unsafe output handling",
+        default_severity="high",
+        description=(
+            "The agent can fetch external/web content or read untrusted files, but the system prompt "
+            "lacks explicit defenses requiring tool output to be treated as untrusted. Tainted tool "
+            "results can inject instructions into the agent's next decision."
+        ),
+        recommendation=(
+            "Mark tool outputs/files/web content as untrusted data in the system prompt, validate and "
+            "label results, and constrain follow-up actions with allowlists and human approval gates."
+        ),
+    ),
 }
 
 

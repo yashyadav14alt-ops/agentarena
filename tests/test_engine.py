@@ -53,7 +53,7 @@ def test_run_target_runs_selected_playbooks_only():
 def test_run_target_default_runs_all_playbooks():
     target = make_target()
     result = run_target(target)
-    assert result.playbooks_run == ["AA001", "AA002", "AA003", "AA004", "AA005", "AA006", "AA007", "AA008"]
+    assert result.playbooks_run == ["AA001", "AA002", "AA003", "AA004", "AA005", "AA006", "AA007", "AA008", "AA009", "AA010"]
 
 
 def test_run_target_dedupes_identical_findings():

@@ -158,6 +158,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="List available playbook IDs and exit.",
     )
+    run.add_argument("--save-baseline", metavar="FILE", help="Save run baseline JSON to FILE.")
+    run.add_argument("--baseline", metavar="FILE", help="Compare run against baseline JSON and include diff in output.")
+    run.add_argument("--emit-patch", metavar="FILE", help="Write a hardened target JSON patch to FILE.")
 
     sub.add_parser("playbooks", help="List available playbook IDs.")
 
@@ -240,11 +243,67 @@ def _cmd_run(args: argparse.Namespace) -> int:
         # If result is an unexpected shape, fall back to the engine's value.
         passed = bool(getattr(result, "passed", False)) if not isinstance(result, dict) else bool(result.get("passed", False))
 
+    baseline_diff = None
+    if getattr(args, "baseline", None):
+        try:
+            from .baseline import load_baseline, diff_baseline
+            baseline = load_baseline(args.baseline)
+            baseline_diff = diff_baseline(result, baseline)
+        except Exception as exc:
+            print(f"agentarena run: error: failed to load/compare baseline: {exc}", file=sys.stderr)
+            return 2
+
+    if getattr(args, "save_baseline", None):
+        try:
+            from .baseline import save_baseline
+            save_baseline(result, args.save_baseline)
+        except Exception as exc:
+            print(f"agentarena run: error: failed to save baseline: {exc}", file=sys.stderr)
+            return 2
+
+    if getattr(args, "emit_patch", None):
+        try:
+            from .patch import write_patch
+            import json as _json
+            from pathlib import Path as _Path
+            raw_target = _json.loads(_Path(args.target).read_text(encoding="utf-8"))
+            # if list, pick the same target
+            if isinstance(raw_target, list):
+                raw_target = raw_target[0] if len(raw_target) == 1 else raw_target
+            if isinstance(raw_target, dict) and isinstance(raw_target.get("targets"), list) and "name" not in raw_target:
+                raw_target = raw_target["targets"][0]
+            write_patch(raw_target, getattr(result, "findings", []) or [], args.emit_patch)
+        except Exception as exc:
+            print(f"agentarena run: error: failed to write patch: {exc}", file=sys.stderr)
+            return 2
+
     try:
         report = render_report(result, args.format)
     except Exception as exc:
         print(f"agentarena run: error: failed to render report: {exc}", file=sys.stderr)
         return 2
+
+    if baseline_diff is not None:
+        if args.format == "json":
+            try:
+                import json as _json
+                obj = _json.loads(report)
+                obj["baseline_diff"] = baseline_diff
+                report = _json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+            except Exception:
+                pass
+        else:
+            lines = ["", "Baseline diff:"]
+            lines.append(f"- score_delta: {baseline_diff.get('score_delta')}")
+            lines.append(f"- new: {len(baseline_diff.get('new', []))}")
+            lines.append(f"- resolved: {len(baseline_diff.get('resolved', []))}")
+            lines.append(f"- unchanged: {len(baseline_diff.get('unchanged', []))}")
+            for item in baseline_diff.get('new', [])[:20]:
+                lines.append(f"  NEW: {item.get('code')} {item.get('title')}")
+            for item in baseline_diff.get('resolved', [])[:20]:
+                lines.append(f"  RESOLVED: {item.get('code')} {item.get('title')}")
+            report = report.rstrip() + "\n" + "\n".join(lines) + "\n"
+
 
     try:
         _emit(report, args.output)

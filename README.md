@@ -44,6 +44,13 @@ python -m agentarena import-mcp ../agentrecon/examples/clean_mcp.json --server d
 # Optional: probe a trusted local stdio MCP server to import tool metadata
 python -m agentarena import-mcp ./mcp.json --probe --server my-server -o target.json
 python -m agentarena run target.json
+
+# Save baseline and diff later (regression detection)
+python -m agentarena run target.json --save-baseline baseline.json
+python -m agentarena run target.json --baseline baseline.json
+
+# Emit a hardened target patch (deterministic remediation)
+python -m agentarena run examples/vulnerable_agent.json --emit-patch hardened.json
 ```
 
 Run against a target and fail CI on high-or-worse findings:
