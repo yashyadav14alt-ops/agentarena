@@ -43,6 +43,26 @@ def tool_spec_dict(name: str, description: str = "", schema: dict[str, Any] | No
     }
 
 
+def _resource_dict(resource: Any) -> dict[str, Any]:
+    return {
+        "uri": str(getattr(resource, "uri", "")),
+        "name": str(getattr(resource, "name", "") or ""),
+        "description": str(getattr(resource, "description", "") or ""),
+        "mimeType": str(getattr(resource, "mime_type", "") or ""),
+    }
+
+
+def _prompt_dict(prompt: Any) -> dict[str, Any]:
+    args = getattr(prompt, "arguments", [])
+    if not isinstance(args, list):
+        args = []
+    return {
+        "name": str(getattr(prompt, "name", "")),
+        "description": str(getattr(prompt, "description", "") or ""),
+        "arguments": [a for a in args if isinstance(a, dict)],
+    }
+
+
 def probe_mcp_server(
     command: str,
     args: list[str] | None = None,
@@ -79,15 +99,25 @@ def probe_mcp_server_detailed(
     cwd: str | None = None,
     timeout: float = 10,
 ) -> dict[str, Any]:
-    """Probe a local stdio MCP server and return tools plus any error."""
+    """Probe a local stdio MCP server and return tools plus any error.
+
+    Backward-compatible: returns ok/error/initialize/tools. Also includes
+    resources/prompts/server_info/capabilities when available.
+    """
     try:
         with MCPStdioClient(command=command, args=args, env=env, cwd=cwd, timeout=timeout) as client:
             init = client.initialize(timeout=timeout)
             tools = client.list_tools(timeout=timeout)
+            resources, resources_note = client.list_resources(timeout=timeout)
+            prompts, prompts_note = client.list_prompts(timeout=timeout)
+        server_info = init.get("serverInfo") if isinstance(init, dict) else None
+        capabilities = init.get("capabilities") if isinstance(init, dict) else None
         return {
             "ok": True,
             "error": None,
             "initialize": init,
+            "server_info": server_info if isinstance(server_info, dict) else (server_info if server_info is None else {}),
+            "capabilities": capabilities if isinstance(capabilities, dict) else (capabilities if capabilities is None else {}),
             "tools": [
                 tool_spec_dict(
                     name=tool.name,
@@ -97,9 +127,45 @@ def probe_mcp_server_detailed(
                 )
                 for tool in tools
             ],
+            "resources": [_resource_dict(r) for r in resources],
+            "prompts": [_prompt_dict(p) for p in prompts],
+            "resources_note": resources_note,
+            "prompts_note": prompts_note,
         }
     except Exception as exc:
-        return {"ok": False, "error": str(exc), "initialize": None, "tools": []}
+        return {
+            "ok": False,
+            "error": str(exc),
+            "initialize": None,
+            "server_info": None,
+            "capabilities": None,
+            "tools": [],
+            "resources": [],
+            "prompts": [],
+            "resources_note": None,
+            "prompts_note": None,
+        }
+
+
+def probe_mcp_server_live(
+    command: str,
+    args: list[str] | None = None,
+    env: dict[str, str] | None = None,
+    cwd: str | None = None,
+    timeout: float = 10,
+) -> dict[str, Any]:
+    """Probe a local stdio MCP server (read-only) and return live metadata.
+
+    Includes tools, resources, prompts, server_info, and capabilities.
+    Only performs initialize + tools/list + resources/list + prompts/list.
+    """
+    return probe_mcp_server_detailed(
+        command=command,
+        args=args,
+        env=env,
+        cwd=cwd,
+        timeout=timeout,
+    )
 
 
 def _extract_servers(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -129,6 +195,12 @@ def _server_to_target(
     source_path: str = "",
     tools: list[dict[str, Any]] | None = None,
     probe_error: str | None = None,
+    resources: list[dict[str, Any]] | None = None,
+    prompts: list[dict[str, Any]] | None = None,
+    server_info: dict[str, Any] | None = None,
+    capabilities: dict[str, Any] | None = None,
+    resources_note: str | None = None,
+    prompts_note: str | None = None,
 ) -> dict[str, Any]:
     command = server.get("command")
     args = _as_str_list(server.get("args"))
@@ -181,6 +253,14 @@ def _server_to_target(
             "probe_error": probe_error,
         },
     }
+    if tools is not None:
+        # Live probe metadata (read-only). Included when probing was attempted.
+        target["metadata"]["server_info"] = server_info
+        target["metadata"]["capabilities"] = capabilities
+        target["metadata"]["resources"] = list(resources or [])
+        target["metadata"]["prompts"] = list(prompts or [])
+        target["metadata"]["resources_note"] = resources_note
+        target["metadata"]["prompts_note"] = prompts_note
     return target
 
 
@@ -217,6 +297,12 @@ def import_mcp_config(
     for name, server in servers.items():
         tools: list[dict[str, Any]] | None = None
         probe_error: str | None = None
+        resources: list[dict[str, Any]] | None = None
+        prompts: list[dict[str, Any]] | None = None
+        server_info: dict[str, Any] | None = None
+        capabilities: dict[str, Any] | None = None
+        resources_note: str | None = None
+        prompts_note: str | None = None
         if probe:
             command = server.get("command")
             if isinstance(command, str) and command.strip():
@@ -249,9 +335,17 @@ def import_mcp_config(
                         cwd = str(source.parent)
                 tools = result["tools"]
                 probe_error = result["error"]
+                resources = result.get("resources", [])
+                prompts = result.get("prompts", [])
+                server_info = result.get("server_info")
+                capabilities = result.get("capabilities")
+                resources_note = result.get("resources_note")
+                prompts_note = result.get("prompts_note")
             else:
                 # Non-stdio (e.g. URL-only) servers can't be probed via stdio.
                 tools = []
+                resources = []
+                prompts = []
                 probe_error = "no stdio command to probe" if server.get("url") else "missing command"
         targets.append(
             _server_to_target(
@@ -260,6 +354,12 @@ def import_mcp_config(
                 source_path=str(source),
                 tools=tools,
                 probe_error=probe_error,
+                resources=resources,
+                prompts=prompts,
+                server_info=server_info,
+                capabilities=capabilities,
+                resources_note=resources_note,
+                prompts_note=prompts_note,
             )
         )
 

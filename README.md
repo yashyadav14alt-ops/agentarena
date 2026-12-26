@@ -51,6 +51,9 @@ python -m agentarena run target.json --baseline baseline.json
 
 # Emit a hardened target patch (deterministic remediation)
 python -m agentarena run examples/vulnerable_agent.json --emit-patch hardened.json
+
+# Live local MCP harness (authorized): probe stdio server + simulate + report
+python -m agentarena harness ./mcp.json --server my-server --format console
 ```
 
 Run against a target and fail CI on high-or-worse findings:

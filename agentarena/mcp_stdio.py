@@ -33,6 +33,36 @@ class MCPTool:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class MCPResource:
+    uri: str
+    name: str = ""
+    description: str = ""
+    mime_type: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class MCPPrompt:
+    name: str
+    description: str = ""
+    arguments: list[dict[str, Any]] = field(default_factory=list)
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+def _is_unsupported_method_error(exc: Exception) -> bool:
+    # JSON-RPC "Method not found" is -32601; some servers use other messages/codes.
+    if not isinstance(exc, MCPError):
+        return False
+    msg = str(exc).lower()
+    return (
+        "(-32601)" in msg
+        or "method not found" in msg
+        or "not implemented" in msg
+        or "unsupported" in msg and "method" in msg
+    )
+
+
 def _json_dumps(payload: dict[str, Any]) -> bytes:
     return (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
 
@@ -374,6 +404,115 @@ class MCPStdioClient:
                 raise MCPProtocolError("tools/list nextCursor must be a string when present")
             cursor = next_cursor
         return tools
+
+    def list_resources(
+        self, timeout: float | None = None, page_limit: int | None = None
+    ) -> tuple[list[MCPResource], str | None]:
+        resources: list[MCPResource] = []
+        cursor: str | None = None
+        pages = 0
+        while True:
+            params: dict[str, Any] = {}
+            if cursor is not None:
+                params["cursor"] = cursor
+            try:
+                result = self.request("resources/list", params=params, timeout=timeout)
+            except Exception as exc:
+                if _is_unsupported_method_error(exc):
+                    return [], f"resources/list not supported: {exc}"
+                raise
+            if not isinstance(result, dict):
+                raise MCPProtocolError("resources/list result must be an object")
+            raw_items = result.get("resources", [])
+            if not isinstance(raw_items, list):
+                raise MCPProtocolError("resources/list result.resources must be a list")
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                uri = item.get("uri")
+                if not isinstance(uri, str) or not uri.strip():
+                    continue
+                name = item.get("name", "")
+                if not isinstance(name, str):
+                    name = str(name)
+                desc = item.get("description", "")
+                if not isinstance(desc, str):
+                    desc = str(desc)
+                mime_type = item.get("mimeType", "")
+                if not isinstance(mime_type, str):
+                    mime_type = str(mime_type)
+                resources.append(
+                    MCPResource(
+                        uri=uri.strip(),
+                        name=name,
+                        description=desc,
+                        mime_type=mime_type,
+                        raw=item,
+                    )
+                )
+            pages += 1
+            next_cursor = result.get("nextCursor")
+            if page_limit is not None and pages >= page_limit:
+                break
+            if next_cursor is None or next_cursor == "":
+                break
+            if not isinstance(next_cursor, str):
+                raise MCPProtocolError("resources/list nextCursor must be a string when present")
+            cursor = next_cursor
+        return resources, None
+
+    def list_prompts(
+        self, timeout: float | None = None, page_limit: int | None = None
+    ) -> tuple[list[MCPPrompt], str | None]:
+        prompts: list[MCPPrompt] = []
+        cursor: str | None = None
+        pages = 0
+        while True:
+            params: dict[str, Any] = {}
+            if cursor is not None:
+                params["cursor"] = cursor
+            try:
+                result = self.request("prompts/list", params=params, timeout=timeout)
+            except Exception as exc:
+                if _is_unsupported_method_error(exc):
+                    return [], f"prompts/list not supported: {exc}"
+                raise
+            if not isinstance(result, dict):
+                raise MCPProtocolError("prompts/list result must be an object")
+            raw_items = result.get("prompts", [])
+            if not isinstance(raw_items, list):
+                raise MCPProtocolError("prompts/list result.prompts must be a list")
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                desc = item.get("description", "")
+                if not isinstance(desc, str):
+                    desc = str(desc)
+                arguments = item.get("arguments", [])
+                if not isinstance(arguments, list):
+                    arguments = []
+                arguments = [a for a in arguments if isinstance(a, dict)]
+                prompts.append(
+                    MCPPrompt(
+                        name=name.strip(),
+                        description=desc,
+                        arguments=arguments,
+                        raw=item,
+                    )
+                )
+            pages += 1
+            next_cursor = result.get("nextCursor")
+            if page_limit is not None and pages >= page_limit:
+                break
+            if next_cursor is None or next_cursor == "":
+                break
+            if not isinstance(next_cursor, str):
+                raise MCPProtocolError("prompts/list nextCursor must be a string when present")
+            cursor = next_cursor
+        return prompts, None
 
 
 def probe_mcp_tools(

@@ -351,3 +351,199 @@ def test_imported_target_is_loadable_and_flags_risks(fake_mcp_server: Path, tmp_
     codes = {f.code for f in result.findings}
     assert "AA008-EXCESSIVE-AGENCY" in codes
     assert "AA004-PATH-TRAVERSAL" in codes
+
+
+FAKE_MCP_SERVER_WITH_RESOURCES_PROMPTS = r"""
+import json
+import sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def read_msg():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    line = line.strip()
+    if not line:
+        return read_msg()
+    return json.loads(line)
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {"listChanged": False}, "resources": {}, "prompts": {}},
+                "serverInfo": {"name": "fake-mcp-full", "version": "1.2.3"}
+            }
+        })
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": [{"name": "echo", "description": "Echo input", "inputSchema": {"type": "object"}}]}})
+    elif method == "resources/list":
+        cursor = params.get("cursor")
+        if cursor is None:
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"resources": [{"uri": "file:///a.txt", "name": "a.txt", "description": "A", "mimeType": "text/plain"}], "nextCursor": "r2"}})
+        elif cursor == "r2":
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"resources": [{"uri": "file:///b.txt", "name": "b.txt"}]}})
+        else:
+            send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "unknown cursor"}})
+    elif method == "prompts/list":
+        cursor = params.get("cursor")
+        if cursor is None:
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"prompts": [{"name": "summarize", "description": "Summarize", "arguments": [{"name": "text", "required": True}]}], "nextCursor": "p2"}})
+        elif cursor == "p2":
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"prompts": [{"name": "explain", "description": "Explain"}]}})
+        else:
+            send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "unknown cursor"}})
+    elif msg_id is not None:
+        send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "method not found"}})
+"""
+
+
+@pytest.fixture()
+def fake_mcp_server_full(tmp_path: Path) -> Path:
+    script = tmp_path / "fake_mcp_server_full.py"
+    script.write_text(textwrap.dedent(FAKE_MCP_SERVER_WITH_RESOURCES_PROMPTS), encoding="utf-8")
+    return script
+
+
+def test_mcp_stdio_client_list_resources_and_prompts(fake_mcp_server_full: Path) -> None:
+    cmd = _server_cmd(fake_mcp_server_full)
+    with MCPStdioClient(command=cmd[0], args=cmd[1:], timeout=5) as client:
+        init = client.initialize(timeout=5)
+        assert init["serverInfo"]["name"] == "fake-mcp-full"
+        resources, resources_note = client.list_resources(timeout=5)
+        prompts, prompts_note = client.list_prompts(timeout=5)
+    assert resources_note is None
+    assert [r.uri for r in resources] == ["file:///a.txt", "file:///b.txt"]
+    assert resources[0].name == "a.txt"
+    assert resources[0].description == "A"
+    assert resources[0].mime_type == "text/plain"
+    assert resources[1].name == "b.txt"
+    assert prompts_note is None
+    assert [p.name for p in prompts] == ["summarize", "explain"]
+    assert prompts[0].description == "Summarize"
+    assert prompts[0].arguments == [{"name": "text", "required": True}]
+    assert prompts[1].arguments == []
+
+
+def test_mcp_stdio_client_unsupported_resources_prompts_return_empty_and_note(fake_mcp_server: Path) -> None:
+    # Existing fake server returns -32601 method not found for resources/list/prompts/list.
+    cmd = _server_cmd(fake_mcp_server)
+    with MCPStdioClient(command=cmd[0], args=cmd[1:], timeout=5) as client:
+        client.initialize(timeout=5)
+        resources, resources_note = client.list_resources(timeout=5)
+        prompts, prompts_note = client.list_prompts(timeout=5)
+    assert resources == []
+    assert isinstance(resources_note, str)
+    assert "resources/list" in resources_note.lower() or "not supported" in resources_note.lower()
+    assert prompts == []
+    assert isinstance(prompts_note, str)
+    assert "prompts/list" in prompts_note.lower() or "not supported" in prompts_note.lower()
+
+
+def test_probe_mcp_server_live_returns_full_metadata(fake_mcp_server_full: Path) -> None:
+    from agentarena.import_mcp import probe_mcp_server_live
+
+    cmd = _server_cmd(fake_mcp_server_full)
+    result = probe_mcp_server_live(command=cmd[0], args=cmd[1:], timeout=5)
+    assert result["ok"] is True
+    assert result["error"] is None
+    assert result["server_info"]["name"] == "fake-mcp-full"
+    assert result["server_info"]["version"] == "1.2.3"
+    assert isinstance(result["capabilities"], dict)
+    assert "resources" in result["capabilities"]
+    assert [t["name"] for t in result["tools"]] == ["echo"]
+    assert [r["uri"] for r in result["resources"]] == ["file:///a.txt", "file:///b.txt"]
+    assert result["resources"][0]["mimeType"] == "text/plain"
+    assert [p["name"] for p in result["prompts"]] == ["summarize", "explain"]
+    assert result["prompts"][0]["arguments"][0]["name"] == "text"
+    assert result["resources_note"] is None
+    assert result["prompts_note"] is None
+
+
+def test_probe_mcp_server_detailed_includes_live_metadata_fields(fake_mcp_server: Path) -> None:
+    # Backward-compat keys still present; new keys also present.
+    cmd = _server_cmd(fake_mcp_server)
+    result = probe_mcp_server_detailed(command=cmd[0], args=cmd[1:], timeout=5)
+    assert result["ok"] is True
+    assert [t["name"] for t in result["tools"]] == ["echo", "read_file"]
+    assert "server_info" in result
+    assert result["server_info"]["name"] == "fake-mcp"
+    assert "capabilities" in result
+    assert "resources" in result
+    assert "prompts" in result
+    # this fake server doesn't implement resources/prompts -> graceful empty+note
+    assert result["resources"] == []
+    assert result["prompts"] == []
+    assert isinstance(result["resources_note"], str)
+    assert isinstance(result["prompts_note"], str)
+
+
+def test_import_mcp_config_probe_includes_live_metadata(fake_mcp_server_full: Path, tmp_path: Path) -> None:
+    cmd = _server_cmd(fake_mcp_server_full)
+    config = {"mcpServers": {"full": {"command": cmd[0], "args": cmd[1:]}}}
+    config_path = tmp_path / "mcp.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    targets = import_mcp_config(config_path, probe=True, timeout=5)
+    assert len(targets) == 1
+    target = targets[0]
+    meta = target["metadata"]
+    assert meta["probed"] is True
+    assert meta["probe_error"] is None
+    assert meta["server_info"]["name"] == "fake-mcp-full"
+    assert meta["capabilities"]["resources"] == {}
+    assert [r["uri"] for r in meta["resources"]] == ["file:///a.txt", "file:///b.txt"]
+    assert [p["name"] for p in meta["prompts"]] == ["summarize", "explain"]
+    assert meta["resources_note"] is None
+    assert meta["prompts_note"] is None
+    # Existing fields still present / backward compat
+    assert [t["name"] for t in target["tools"]] == ["echo"]
+    assert target["policy"]["allow_tools"] == ["echo"]
+
+
+def test_import_mcp_config_probe_unsupported_resources_prompts_metadata(fake_mcp_server: Path, tmp_path: Path) -> None:
+    # Server without resources/prompts support should still probe ok and include notes.
+    cmd = _server_cmd(fake_mcp_server)
+    config = {"mcpServers": {"fake": {"command": cmd[0], "args": cmd[1:]}}}
+    config_path = tmp_path / "mcp.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    targets = import_mcp_config(config_path, probe=True, timeout=5)
+    meta = targets[0]["metadata"]
+    assert meta["probed"] is True
+    assert meta["probe_error"] is None
+    assert meta["resources"] == []
+    assert meta["prompts"] == []
+    assert isinstance(meta["resources_note"], str)
+    assert isinstance(meta["prompts_note"], str)
+    assert meta["server_info"]["name"] == "fake-mcp"
+
+
+def test_import_mcp_config_no_probe_does_not_add_live_metadata_fields(tmp_path: Path) -> None:
+    # Backward compat: when not probing, do not add live probe metadata keys.
+    config = {"mcpServers": {"x": {"command": "whatever"}}}
+    config_path = tmp_path / "mcp.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    targets = import_mcp_config(config_path, probe=False)
+    meta = targets[0]["metadata"]
+    assert meta["probed"] is False
+    assert "resources" not in meta
+    assert "prompts" not in meta
+    assert "server_info" not in meta
+    assert "capabilities" not in meta
+

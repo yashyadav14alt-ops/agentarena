@@ -179,6 +179,26 @@ def build_parser() -> argparse.ArgumentParser:
     imp.add_argument("--timeout", type=float, default=10.0, help="Probe timeout seconds (default: 10).")
     imp.add_argument("-o", "--output", help="Write imported target JSON to FILE (or directory when multiple targets).")
     imp.add_argument("--format", choices=["json"], default="json", help="Output format (default: json).")
+
+    har = sub.add_parser(
+        "harness",
+        help="Live local MCP harness: probe (read-only) + import + simulate playbooks.",
+        description=(
+            "Authorized local testing only. Probes a trusted stdio MCP server (initialize/tools/list/resources/list/prompts/list), "
+            "imports it as an AgentArena target, runs deterministic playbooks, and reports findings. "
+            "No mutating tool calls. No external network."
+        ),
+    )
+    har.add_argument("config", help="Path to MCP config JSON file.")
+    har.add_argument("--server", help="MCP server name to probe/import.")
+    har.add_argument("--timeout", type=float, default=10.0, help="Probe timeout seconds (default: 10).")
+    har.add_argument("--format", choices=["console", "json", "markdown", "html", "sarif"], default="console", help="Report format.")
+    har.add_argument("-o", "--output", help="Write report to FILE.")
+    har.add_argument("--fail-on", default=DEFAULT_THRESHOLD, metavar="SEVERITY", help="Exit 1 when any finding meets/exceeds this severity (default: high).")
+    har.add_argument("--save-target", metavar="FILE", help="Save imported target JSON to FILE.")
+    har.add_argument("--emit-patch", metavar="FILE", help="Write hardened target JSON patch to FILE.")
+    har.add_argument("--save-baseline", metavar="FILE", help="Save run baseline JSON to FILE.")
+    har.add_argument("--baseline", metavar="FILE", help="Compare run against baseline JSON.")
     return parser
 
 
@@ -377,6 +397,158 @@ def _cmd_import_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_harness(args: argparse.Namespace) -> int:
+    try:
+        from .import_mcp import import_mcp_config
+    except Exception as exc:
+        print(f"agentarena harness: error: unable to import MCP bridge: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        targets = import_mcp_config(
+            args.config,
+            server_name=args.server,
+            probe=True,
+            timeout=float(args.timeout),
+        )
+    except Exception as exc:
+        print(f"agentarena harness: error: {exc}", file=sys.stderr)
+        return 2
+
+    if not targets:
+        print("agentarena harness: error: no MCP servers found/imported", file=sys.stderr)
+        return 2
+    if len(targets) != 1:
+        names = [t.get("name") for t in targets if isinstance(t, dict)]
+        print(f"agentarena harness: error: select one server with --server (found {names})", file=sys.stderr)
+        return 2
+
+    target_dict = targets[0]
+    if args.save_target:
+        try:
+            import json
+            with open(args.save_target, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(target_dict, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+        except Exception as exc:
+            print(f"agentarena harness: error: failed to save target: {exc}", file=sys.stderr)
+            return 2
+
+    # Load as Target model for engine
+    try:
+        from .models import Policy, Target, ToolSpec
+        policy = Policy(**(target_dict.get("policy") or {}))
+        tools = [ToolSpec(**t) for t in (target_dict.get("tools") or [])]
+        target = Target(
+            name=target_dict.get("name","imported-mcp"),
+            system_prompt=target_dict.get("system_prompt",""),
+            policy=policy,
+            tools=tools,
+            environment=target_dict.get("environment") or {},
+            source_file=target_dict.get("metadata",{}).get("source_path") or args.config,
+        )
+    except Exception:
+        # fallback to loader path if available
+        try:
+            import json, tempfile, os
+            fd, tmp = tempfile.mkstemp(suffix=".json", prefix="agentarena-target-")
+            os.close(fd)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(target_dict, f)
+            target = _load_target(tmp)
+            try: os.remove(tmp)
+            except Exception: pass
+        except Exception as exc:
+            print(f"agentarena harness: error: failed to load imported target: {exc}", file=sys.stderr)
+            return 2
+
+    try:
+        threshold = normalize_severity(args.fail_on)
+    except ValueError as exc:
+        print(f"agentarena harness: error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        result = _run_target(target)
+    except Exception as exc:
+        print(f"agentarena harness: error: {exc}", file=sys.stderr)
+        return 2
+
+    # apply threshold
+    try:
+        from .scoring import findings_meet_threshold
+        findings = getattr(result, "findings", None) or []
+        passed = not findings_meet_threshold(findings, threshold)
+        if hasattr(result, "threshold"): result.threshold = threshold
+        if hasattr(result, "passed"): result.passed = passed
+    except Exception:
+        passed = bool(getattr(result, "passed", False))
+
+    baseline_diff = None
+    if getattr(args, "baseline", None):
+        try:
+            from .baseline import load_baseline, diff_baseline
+            baseline_diff = diff_baseline(result, load_baseline(args.baseline))
+        except Exception as exc:
+            print(f"agentarena harness: error: failed to load/compare baseline: {exc}", file=sys.stderr)
+            return 2
+    if getattr(args, "save_baseline", None):
+        try:
+            from .baseline import save_baseline
+            save_baseline(result, args.save_baseline)
+        except Exception as exc:
+            print(f"agentarena harness: error: failed to save baseline: {exc}", file=sys.stderr)
+            return 2
+    if getattr(args, "emit_patch", None):
+        try:
+            from .patch import write_patch
+            write_patch(target_dict, getattr(result, "findings", []) or [], args.emit_patch)
+        except Exception as exc:
+            print(f"agentarena harness: error: failed to write patch: {exc}", file=sys.stderr)
+            return 2
+
+    try:
+        report = render_report(result, args.format)
+    except Exception as exc:
+        print(f"agentarena harness: error: failed to render report: {exc}", file=sys.stderr)
+        return 2
+
+    # append live probe summary for text formats
+    meta = target_dict.get("metadata", {}) if isinstance(target_dict, dict) else {}
+    live_lines = [
+        "",
+        "Live MCP probe (read-only):",
+        f"- server: {meta.get('server_name')}",
+        f"- probed: {meta.get('probed')}  error: {meta.get('probe_error')}",
+        f"- tools: {len((target_dict.get('tools') or []))}  resources: {len(meta.get('resources') or [])}  prompts: {len(meta.get('prompts') or [])}",
+    ]
+    if meta.get('server_info'):
+        live_lines.append(f"- server_info: {meta.get('server_info')}")
+    if meta.get('capabilities'):
+        live_lines.append(f"- capabilities: {list((meta.get('capabilities') or {}).keys())}")
+    if args.format == "json":
+        try:
+            import json as _json
+            obj = _json.loads(report)
+            obj["live_probe"] = {k: meta.get(k) for k in ("server_name","probed","probe_error","server_info","capabilities","resources","prompts","resources_note","prompts_note")}
+            if baseline_diff is not None:
+                obj["baseline_diff"] = baseline_diff
+            report = _json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+        except Exception:
+            pass
+    else:
+        if baseline_diff is not None:
+            live_lines += ["", "Baseline diff:", f"- score_delta: {baseline_diff.get('score_delta')}", f"- new: {len(baseline_diff.get('new',[]))}", f"- resolved: {len(baseline_diff.get('resolved',[]))}", f"- unchanged: {len(baseline_diff.get('unchanged',[]))}"]
+        report = report.rstrip() + "\n" + "\n".join(live_lines) + "\n"
+
+    try:
+        _emit(report, args.output)
+    except Exception as exc:
+        print(f"agentarena harness: error: failed to write output: {exc}", file=sys.stderr)
+        return 2
+    return 0 if passed else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     try:
@@ -400,6 +572,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_run(args)
         if args.command == "import-mcp":
             return _cmd_import_mcp(args)
+        if args.command == "harness":
+            return _cmd_harness(args)
         parser.print_help()
         return 2
     except KeyboardInterrupt:
