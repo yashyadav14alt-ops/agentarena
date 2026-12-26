@@ -1,0 +1,287 @@
+"""Command-line interface for AgentArena."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from typing import Any, Sequence
+
+from . import __version__
+from .report import render_report
+from .scoring import DEFAULT_THRESHOLD, normalize_severity
+
+VERSION_TEXT = f"AgentArena {__version__}"
+
+
+def _load_target(path: str) -> Any:
+    # Spec names the module "loader"; support a small set of likely names.
+    try:
+        from .loader import load_target  # type: ignore
+    except Exception:
+        try:
+            from .loader import load_target_file as load_target  # type: ignore
+        except Exception as exc:  # pragma: no cover - depends on peer modules
+            raise RuntimeError(
+                "unable to import target loader (expected agentarena.loader.load_target)"
+            ) from exc
+    return load_target(path)
+
+
+def _run_target(target: Any, playbook_ids: list[str] | None = None) -> Any:
+    try:
+        from .engine import run_target  # type: ignore
+    except Exception as exc:  # pragma: no cover - depends on peer modules
+        raise RuntimeError(
+            "unable to import engine (expected agentarena.engine.run_target)"
+        ) from exc
+    try:
+        return run_target(target, playbook_ids=playbook_ids)
+    except TypeError:
+        # Fallback for alternate signature.
+        if playbook_ids is None:
+            return run_target(target)
+        return run_target(target, playbook_ids)
+
+
+def _iter_playbooks() -> list[Any]:
+    # Support a few plausible interfaces for the playbooks module.
+    try:
+        from . import playbooks as playbooks_mod  # type: ignore
+    except Exception as exc:  # pragma: no cover
+        raise RuntimeError(
+            "unable to import playbooks (expected agentarena.playbooks)"
+        ) from exc
+
+    for name in ("list_playbooks", "get_playbooks", "all_playbooks"):
+        fn = getattr(playbooks_mod, name, None)
+        if callable(fn):
+            items = fn()
+            return list(items)
+
+    for name in ("PLAYBOOKS", "ALL_PLAYBOOKS", "REGISTRY"):
+        value = getattr(playbooks_mod, name, None)
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            return list(value.values())
+        return list(value)
+
+    raise RuntimeError("playbooks module does not expose a supported listing interface")
+
+
+def _playbook_id(playbook: Any) -> str:
+    if isinstance(playbook, str):
+        return playbook
+    if isinstance(playbook, dict):
+        for key in ("id", "code", "name"):
+            if key in playbook:
+                return str(playbook[key])
+    for attr in ("id", "code", "name"):
+        if hasattr(playbook, attr):
+            return str(getattr(playbook, attr))
+    return str(playbook)
+
+
+def _playbook_title(playbook: Any) -> str:
+    if isinstance(playbook, dict):
+        return str(playbook.get("title", playbook.get("name", "")))
+    return str(getattr(playbook, "title", getattr(playbook, "name", "")))
+
+
+def list_playbook_ids() -> list[str]:
+    ids = [_playbook_id(p) for p in _iter_playbooks()]
+    # Stable, de-duped output.
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in ids:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def format_playbooks_listing() -> str:
+    lines: list[str] = []
+    seen: set[str] = set()
+    for pb in _iter_playbooks():
+        pb_id = _playbook_id(pb)
+        if pb_id in seen:
+            continue
+        seen.add(pb_id)
+        title = _playbook_title(pb)
+        if title and title != pb_id:
+            lines.append(f"{pb_id}\t{title}")
+        else:
+            lines.append(pb_id)
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agentarena",
+        description=(
+            "AgentArena: deterministic red-team simulation for AI agent / MCP tool setups. "
+            "Authorized testing only; no real LLM calls or external network access."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=VERSION_TEXT)
+    sub = parser.add_subparsers(dest="command")
+
+    run = sub.add_parser(
+        "run",
+        help="Run playbooks against a target JSON file and render a report.",
+        description="Run deterministic attack playbooks against a target definition.",
+    )
+    run.add_argument("target", nargs="?", help="Path to target JSON file.")
+    run.add_argument(
+        "--format",
+        choices=["console", "json", "markdown", "html"],
+        default="console",
+        help="Report format (default: console).",
+    )
+    run.add_argument("-o", "--output", help="Write report to FILE instead of stdout.")
+    run.add_argument(
+        "--playbook",
+        action="append",
+        dest="playbooks",
+        metavar="ID",
+        help="Run only the specified playbook ID (can be repeated).",
+    )
+    run.add_argument(
+        "--fail-on",
+        default=DEFAULT_THRESHOLD,
+        metavar="SEVERITY",
+        help="Exit 1 when any finding meets or exceeds this severity (default: high).",
+    )
+    run.add_argument(
+        "--list-playbooks",
+        action="store_true",
+        help="List available playbook IDs and exit.",
+    )
+
+    sub.add_parser("playbooks", help="List available playbook IDs.")
+    return parser
+
+
+def _emit(text: str, output: str | None) -> None:
+    if output:
+        with open(output, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+    else:
+        sys.stdout.write(text)
+
+
+def _cmd_playbooks(_args: argparse.Namespace) -> int:
+    listing = format_playbooks_listing()
+    if listing:
+        sys.stdout.write(listing + "\n")
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    if args.list_playbooks:
+        return _cmd_playbooks(args)
+
+    if not args.target:
+        print("agentarena run: error: TARGET is required unless --list-playbooks is used", file=sys.stderr)
+        return 2
+
+    try:
+        threshold = normalize_severity(args.fail_on)
+    except ValueError as exc:
+        print(f"agentarena run: error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        target = _load_target(args.target)
+    except Exception as exc:
+        print(f"agentarena run: error: failed to load target: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        result = _run_target(target, playbook_ids=args.playbooks)
+    except Exception as exc:
+        print(f"agentarena run: error: {exc}", file=sys.stderr)
+        return 2
+
+    # Ensure threshold/passed reflect the CLI's requested threshold.
+    try:
+        from .scoring import findings_meet_threshold  # local import for clarity
+
+        findings = getattr(result, "findings", None)
+        if findings is None and isinstance(result, dict):
+            findings = result.get("findings", [])
+        passed = not findings_meet_threshold(findings or [], threshold)
+        if hasattr(result, "threshold"):
+            result.threshold = threshold
+        elif isinstance(result, dict):
+            result["threshold"] = threshold
+        if hasattr(result, "passed"):
+            result.passed = passed
+        elif isinstance(result, dict):
+            result["passed"] = passed
+    except Exception:
+        # If result is an unexpected shape, fall back to the engine's value.
+        passed = bool(getattr(result, "passed", False)) if not isinstance(result, dict) else bool(result.get("passed", False))
+
+    try:
+        report = render_report(result, args.format)
+    except Exception as exc:
+        print(f"agentarena run: error: failed to render report: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        _emit(report, args.output)
+    except Exception as exc:
+        print(f"agentarena run: error: failed to write output: {exc}", file=sys.stderr)
+        return 2
+
+    # Exit code: 0 no findings >= threshold, 1 findings >= threshold.
+    # Prefer our computed passed value when available.
+    if "passed" in locals():
+        return 0 if passed else 1
+    result_passed = bool(getattr(result, "passed", False)) if not isinstance(result, dict) else bool(result.get("passed", False))
+    return 0 if result_passed else 1
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        if isinstance(code, int):
+            return code
+        return 2
+
+    if not args.command:
+        parser.print_help()
+        return 2
+
+    try:
+        if args.command == "playbooks":
+            return _cmd_playbooks(args)
+        if args.command == "run":
+            return _cmd_run(args)
+        parser.print_help()
+        return 2
+    except KeyboardInterrupt:
+        print("agentarena: interrupted", file=sys.stderr)
+        return 2
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        if isinstance(code, int):
+            return code
+        print(str(code), file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"agentarena: error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

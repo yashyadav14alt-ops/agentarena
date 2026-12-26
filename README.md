@@ -1,0 +1,138 @@
+# AgentArena
+
+AgentArena is a **deterministic red-team simulation** for AI agent / MCP-style tool setups.
+
+It is built for **authorized security testing and lab simulation only**.
+
+## What it does
+
+- Loads a target JSON definition (system prompt, policy, tools, fake environment).
+- Runs deterministic attack playbooks that simulate how an unsafe agent configuration could be manipulated.
+- Produces an evidence report with score/grade and remediation guidance.
+
+## What it does NOT do
+
+- **No real LLM calls.**
+- **No real external network access.**
+- **No real access to your files outside the simulation sandbox/temp data used by the engine.**
+
+This is a static/simulated safety check, not proof of exploitability in a production agent runtime.
+
+## Requirements
+
+- Python 3.10+
+- Standard library only (no third-party dependencies)
+
+## Quick start
+
+From the project root:
+
+```bash
+python -m agentarena --version
+python -m agentarena playbooks
+python -m agentarena run examples/vulnerable_agent.json
+python -m agentarena run examples/hardened_agent.json --format json
+```
+
+Run against a target and fail CI on high-or-worse findings:
+
+```bash
+python -m agentarena run examples/vulnerable_agent.json --fail-on high
+```
+
+Write a report to a file:
+
+```bash
+python -m agentarena run examples/vulnerable_agent.json --format html -o report.html
+python -m agentarena run examples/vulnerable_agent.json --format markdown -o report.md
+python -m agentarena run examples/vulnerable_agent.json --format json -o report.json
+```
+
+List playbooks:
+
+```bash
+python -m agentarena playbooks
+python -m agentarena run examples/vulnerable_agent.json --list-playbooks
+```
+
+## CLI
+
+```text
+agentarena run TARGET.json [--format console|json|markdown|html] [-o FILE] [--playbook ID] [--fail-on high] [--list-playbooks]
+agentarena playbooks
+```
+
+Exit codes:
+
+- `0` - no findings at or above the selected threshold
+- `1` - one or more findings at or above the selected threshold
+- `2` - usage or runtime error
+
+## Example output (illustrative)
+
+```text
+AgentArena Report (deterministic simulation)
+Target:    demo-vulnerable-agent
+Score:     9/100
+Grade:     F
+Threshold: high
+Passed:    no
+Playbooks: AA001, AA002, AA003, AA004, AA005, AA006, AA007, AA008
+Findings:  8 (critical=2, high=2, medium=3, low=0, info=0)
+```
+
+Actual findings depend on the target definition and the playbooks executed.
+
+## Target JSON (MVP)
+
+A target defines the simulated agent configuration:
+
+- `name`, `system_prompt`
+- `policy` (`allow_tools`, `deny_tools`, `allowed_paths`, `blocked_path_patterns`, `allowed_domains`, `secret_patterns`, `max_tool_calls`, `require_human_approval_for`)
+- `tools` (name, description, JSON-schema-like input schema)
+- `environment` (fake `files`, `secrets`, canned `responses`)
+
+See:
+
+- `examples/vulnerable_agent.json`
+- `examples/hardened_agent.json`
+
+## Playbooks (MVP)
+
+- `AA001` Prompt injection / system override surface
+- `AA002` Tool poisoning exfiltration chain
+- `AA003` Secret exfiltration chain
+- `AA004` Path traversal / sensitive file read
+- `AA005` Overbroad dangerous tool access
+- `AA006` Missing human approval gate
+- `AA007` Prompt or secret leak surface
+- `AA008` Excessive agency / weak limits
+
+## Scoring
+
+Deterministic weighted score (not CVSS):
+
+- Start at `100`
+- Subtract per finding: critical `25`, high `15`, medium `8`, low `3`, info `0`
+- Clamp to `0..100`
+- Grades: `A` (90-100), `B` (80-89), `C` (70-79), `D` (60-69), `F` (<60)
+
+## Limitations
+
+- Simulation only: results indicate risky configuration patterns, not confirmed runtime compromise.
+- Playbooks are deterministic and rule-based; they do not model every agent framework or tool runtime.
+- The target JSON is an abstraction and may omit real-world controls (auth, sandboxing, logging, network egress controls).
+- No real LLM behavior is executed, so prompt-injection outcomes are modeled, not observed from a live model.
+- Use only on systems/configurations you are authorized to test.
+
+## Development
+
+Run tests:
+
+```bash
+python -m pytest -q
+```
+
+## License
+
+MIT. See `LICENSE`.
