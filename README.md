@@ -1,5 +1,9 @@
 # AgentArena
 
+[![CI](https://github.com/yashyadav14alt-ops/agentarena/actions/workflows/ci.yml/badge.svg)](https://github.com/yashyadav14alt-ops/agentarena/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/yashyadav14alt-ops/agentarena)](https://github.com/yashyadav14alt-ops/agentarena/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 AgentArena is a **deterministic red-team simulation** for AI agent / MCP-style tool setups.
 
 It is built for **authorized security testing and lab simulation only**.
