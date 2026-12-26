@@ -162,3 +162,9 @@ python -m pytest -q
 ## License
 
 MIT. See `LICENSE`.
+
+
+## Related tools
+
+- [AgentRecon](https://github.com/yashyadav14alt-ops/agentrecon) ? MCP/AI-agent config security scanner (secrets, permissions, tool poisoning).
+- [AuthRage](https://github.com/yashyadav14alt-ops/authrage) ? authorized API access-control testing CLI (IDOR/BOLA/BFLA), safe-by-default replay.
