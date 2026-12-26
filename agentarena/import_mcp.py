@@ -220,13 +220,33 @@ def import_mcp_config(
         if probe:
             command = server.get("command")
             if isinstance(command, str) and command.strip():
+                raw_cwd = server.get("cwd")
+                args_list = _as_str_list(server.get("args"))
+                env_dict = _as_str_dict(server.get("env"))
+                def _resolve_cwd(base: Path) -> str:
+                    if raw_cwd is None:
+                        # Heuristic: prefer config dir; but if script-like args point outside it, try parent too.
+                        candidates = [base, base.parent]
+                        for cand in candidates:
+                            if any((cand / a).exists() for a in args_list if isinstance(a, str) and not a.startswith('-')):
+                                return str(cand)
+                        return str(base)
+                    cwd_path = Path(str(raw_cwd))
+                    return str(cwd_path if cwd_path.is_absolute() else (base / cwd_path))
+                cwd = _resolve_cwd(source.parent)
                 result = probe_mcp_server_detailed(
                     command=command,
-                    args=_as_str_list(server.get("args")),
-                    env=_as_str_dict(server.get("env")),
-                    cwd=str(server["cwd"]) if server.get("cwd") is not None else None,
+                    args=args_list,
+                    env=env_dict,
+                    cwd=cwd,
                     timeout=timeout,
                 )
+                # If probe failed and we guessed cwd, retry once with config's parent as-is.
+                if result["error"] and raw_cwd is None and cwd != str(source.parent):
+                    retry = probe_mcp_server_detailed(command=command, args=args_list, env=env_dict, cwd=str(source.parent), timeout=timeout)
+                    if not retry["error"]:
+                        result = retry
+                        cwd = str(source.parent)
                 tools = result["tools"]
                 probe_error = result["error"]
             else:
