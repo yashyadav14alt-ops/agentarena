@@ -168,3 +168,4 @@ MIT. See `LICENSE`.
 
 - [AgentRecon](https://github.com/yashyadav14alt-ops/agentrecon) ? MCP/AI-agent config security scanner (secrets, permissions, tool poisoning).
 - [AuthRage](https://github.com/yashyadav14alt-ops/authrage) ? authorized API access-control testing CLI (IDOR/BOLA/BFLA), safe-by-default replay.
+- [PromptMap](https://github.com/yashyadav14alt-ops/promptmap) ? authorized LLM prompt-injection/jailbreak test CLI (safe by default).
