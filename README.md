@@ -143,6 +143,23 @@ Deterministic weighted score (not CVSS):
 - Clamp to `0..100`
 - Grades: `A` (90-100), `B` (80-89), `C` (70-79), `D` (60-69), `F` (<60)
 
+
+## Free vs Pro
+
+| | Free (MIT) | Pro (Insane) |
+|---|---|---|
+| Deterministic playbooks (AA001-AA010) | Yes | Yes |
+| Local MCP import/probe + simulation | Yes | Yes |
+| JSON/Markdown/HTML/SARIF reports | Yes | Yes |
+| Baseline diff + patch suggestions | Yes | Yes |
+| CI-friendly exit codes | Yes | Yes |
+| Live sandboxed exploit harness (real tool traces) | - | Yes |
+| LLM-attacker/judge red-team mode | - | Yes |
+| Custom playbooks + policy packs | - | Yes |
+| Continuous agent regression monitoring | - | Yes |
+| Team dashboard / hosted reports | - | Yes |
+
+**Free CLI stays free (MIT).** Pro is the "insane" tier for teams shipping AI agents ? contact: yashyadav14alt-ops@users.noreply.github.com.
 ## Limitations
 
 - Simulation only: results indicate risky configuration patterns, not confirmed runtime compromise.
